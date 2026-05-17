@@ -22,10 +22,12 @@
 #include <array>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <unordered_map>
 #include <vector>
@@ -33,6 +35,7 @@
 class Aura;
 class AuraApplication;
 class AuraEffect;
+class Creature;
 class DamageInfo;
 class HealInfo;
 class Item;
@@ -78,23 +81,25 @@ public:
     // --- Chronicle extension events (CHRONICLE_*) ---
     static std::string Header(std::string const& realmName);
     static std::string ZoneInfo(std::string const& zoneName, uint32 mapId,
-                                uint32 instanceId, std::string const& instanceType);
+                                uint32 instanceId, std::string const& instanceType,
+                                std::string const& runType);
     static std::string CombatantInfo(Player* player);
     static std::string UnitInfo(Unit* unit);
     static std::string UnitEvade(Unit* unit, uint8 evadeReason);
     static std::string UnitCombat(Unit* unit, Unit* victim);
+    static std::string UnitDespawn(Creature* creature);
 
     // --- Standard WotLK combat events ---
 
     // Melee auto-attack with full outcome data.
     // slot selects the damage sub-index (0 or 1).
     // overkill is the hook-provided value (combined damage vs HP).
-    static std::string SwingDamage(CalcDamageInfo* damageInfo,
+    static std::string SwingDamage(CalcDamageInfo const* damageInfo,
                                    uint8 slot, int32 overkill);
-    static std::string SwingMissed(CalcDamageInfo* damageInfo);
+    static std::string SwingMissed(CalcDamageInfo const* damageInfo);
 
     // Spell damage with absorb/resist/block
-    static std::string SpellDamage(SpellNonMeleeDamage* log, int32 overkill);
+    static std::string SpellDamage(SpellNonMeleeDamage const* log, int32 overkill);
 
     // Spell miss/immune/resist/reflect
     static std::string SpellMissed(Unit* attacker, Unit* victim, uint32 spellId,
@@ -114,7 +119,7 @@ public:
     static std::string SpellPeriodicEnergize(Unit* victim, SpellPeriodicAuraLogInfo* pInfo);
 
     // Damage shield (thorns etc.)
-    static std::string DamageShield(DamageInfo* damageInfo, uint32 overkill);
+    static std::string DamageShield(Unit* shieldOwner, Unit* attacker, SpellInfo const* spell, uint32 damage, uint32 absorb, uint32 overkill);
 
     // Absorb aura soaked damage (PW:S, Mana Shield, etc.)
     static std::string SpellAbsorbed(DamageInfo& dmgInfo,
@@ -249,8 +254,29 @@ public:
     std::string GetInstanceToken(uint32 instanceId) const;
 
 private:
+    enum class BackgroundTaskType
+    {
+        Upload,
+        Ping,
+    };
+
+    struct BackgroundTask
+    {
+        BackgroundTaskType type = BackgroundTaskType::Upload;
+        std::string path;
+        std::string url;
+        std::string secret;
+        uint32 instanceId = 0;
+        std::string mapName;
+        std::string realmName;
+        std::string instanceToken;
+        bool requireTls = false;
+        bool verifyTls = true;
+    };
+
     InstanceTracker() = default;
 
+    bool ShouldTrackMap(Map const* map) const;
     CombatLogWriter* GetOrCreateWriter(Map* map);
     void FinalizeWriterForIdleRotation(uint32 instanceId, std::unique_ptr<CombatLogWriter> writer,
                                        std::string instanceToken);
@@ -258,6 +284,14 @@ private:
     void EmitCombatantInfoIfNeeded(CombatLogWriter& writer, Player* player, uint32 instanceId);
     void QueueUploadTask(std::string path, uint32 instanceId, std::string mapName,
                          std::string realmName, std::string instanceToken);
+    void EnqueueUploadTaskLocked(std::string path, std::string url, std::string secret,
+                                 uint32 instanceId, std::string mapName,
+                                 std::string realmName, std::string instanceToken,
+                                 bool requireTls, bool verifyTls);
+    void EnqueuePingTaskLocked(std::string url, std::string secret,
+                               bool requireTls, bool verifyTls);
+    void EnsureTaskWorkerStartedLocked();
+    void RunTaskWorker();
 
     // Generate a 128-bit random hex token (32 chars) for unique instance identity.
     // Uses AzerothCore's rand32() + ByteArrayToHexStr().
@@ -273,8 +307,11 @@ private:
 
     std::mutex _taskMutex;
     std::condition_variable _taskCv;
+    std::deque<BackgroundTask> _taskQueue;
+    std::thread _taskWorker;
     uint32 _activeBackgroundTasks = 0;
     bool _shuttingDown = false;
+    uint64 _nextSnapshotId = 0;
 
     static void UploadAndDelete(std::string path, std::string url, std::string secret,
                                 uint32 instanceId, std::string mapName, std::string realmName,
@@ -286,10 +323,11 @@ private:
     std::string _uploadSecret;
     bool        _requireTls = false;
     bool        _verifyTls = true;
+    bool        _trackDungeonRuns = true;
     uint32      _idleCloseSeconds = 0;
     bool        _rotateOnIdle = false;
-    bool        _uploadSnapshots = true;
-    bool        _snapshotOnEncounterCredit = true;
+    bool        _uploadSnapshots = false;
+    bool        _snapshotOnEncounterCredit = false;
 };
 
 #endif // MOD_CHRONICLE_H
