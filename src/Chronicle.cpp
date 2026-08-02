@@ -70,11 +70,16 @@ std::string EventFormatter::Guid(ObjectGuid guid)
 
 uint64 EventFormatter::Now()
 {
-    // Real wall-clock milliseconds since Unix epoch.
-    auto now = std::chrono::system_clock::now();
+    // Wall-clock milliseconds since Unix epoch, but never decreasing: Chronicle
+    // rejects a log whose timestamps go backwards, and the wall clock does step
+    // back on NTP/hypervisor resync (notably under WSL2). Anchor to the wall
+    // clock once, then advance with a monotonic source.
+    static auto const wallAnchor = std::chrono::system_clock::now().time_since_epoch();
+    static auto const steadyAnchor = std::chrono::steady_clock::now();
+
+    auto elapsed = std::chrono::steady_clock::now() - steadyAnchor;
     return static_cast<uint64>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            now.time_since_epoch())
+        std::chrono::duration_cast<std::chrono::milliseconds>(wallAnchor + elapsed)
             .count());
 }
 
