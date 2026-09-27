@@ -651,6 +651,7 @@ public:
         ALLMAPHOOK_ON_PLAYER_ENTER_ALL,
         ALLMAPHOOK_ON_PLAYER_LEAVE_ALL,
         ALLMAPHOOK_ON_DESTROY_INSTANCE,
+        ALLMAPHOOK_ON_DESTROY_MAP,
     }) { }
 
     void OnPlayerEnterAll(Map* map, Player* player) override
@@ -674,7 +675,16 @@ public:
         if (!map)
             return;
 
-        InstanceTracker::Instance().RemoveInstance(map->GetInstanceId());
+        InstanceTracker::Instance().BeginInstanceUnload(map->GetInstanceId());
+    }
+
+    // runs in Map::~Map, so after DestroyInstance's UnloadAll()
+    void OnDestroyMap(Map* map) override
+    {
+        if (!map || !map->IsDungeon())
+            return;
+
+        InstanceTracker::Instance().EndInstanceUnload(map->GetInstanceId());
     }
 };
 

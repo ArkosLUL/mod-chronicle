@@ -127,6 +127,9 @@ Configure via environment variables or `mod_chronicle.conf`:
 
 When both `UploadURL` and `UploadSecret` are set, log files are gzipped,
 uploaded to Chronicle when an instance closes, and deleted on success.
+While Chronicle is unreachable, uploads wait and are retried with a growing
+delay (30 seconds up to 5 minutes). Files still waiting when the worldserver
+shuts down are uploaded by the orphaned-log sweep on the next startup.
 
 Chronicle accepts both `http://` and `https://` upload URLs. If you want to
 enforce HTTPS in production, set `Chronicle.RequireTLS = 1`. If your dev HTTPS

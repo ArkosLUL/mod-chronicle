@@ -1233,6 +1233,8 @@ bool CombatLogWriter::IsIdleFor(std::chrono::seconds idleTimeout) const
 namespace
 {
 constexpr auto ShutdownTaskWaitTimeout = std::chrono::seconds(45);
+constexpr auto UploadRetryInitialDelay = std::chrono::seconds(30);
+constexpr auto UploadRetryMaxDelay = std::chrono::minutes(5);
 }
 
 InstanceTracker& InstanceTracker::Instance()
@@ -1423,6 +1425,20 @@ void InstanceTracker::RunTaskWorker()
             std::unique_lock<std::mutex> lock(_taskMutex);
             _taskCv.wait(lock, [this]() { return _shuttingDown || !_taskQueue.empty(); });
 
+            // endpoint is down: each upload would gzip its file just to fail, and Shutdown() joins this thread
+            if (_shuttingDown && _uploadRetryDelay.count() > 0)
+            {
+                auto const leftOnDisk = std::erase_if(_taskQueue,
+                    [](BackgroundTask const& queued) { return queued.type == BackgroundTaskType::Upload; });
+
+                if (leftOnDisk)
+                {
+                    LOG_WARN("module", "Chronicle: upload endpoint unreachable during shutdown, leaving {} log file(s) "
+                             "on disk for the next startup sweep", leftOnDisk);
+                    _taskCv.notify_all();
+                }
+            }
+
             if (_taskQueue.empty())
             {
                 if (_shuttingDown)
@@ -1436,18 +1452,13 @@ void InstanceTracker::RunTaskWorker()
             ++_activeBackgroundTasks;
         }
 
+        UploadResult result = UploadResult::Failed;
         try
         {
             if (task.type == BackgroundTaskType::Upload)
-            {
-                UploadAndDelete(std::move(task.path), std::move(task.url), std::move(task.secret),
-                                task.instanceId, std::move(task.mapName), std::move(task.realmName),
-                                std::move(task.instanceToken), task.requireTls, task.verifyTls);
-            }
+                result = UploadAndDelete(task);
             else
-            {
-                PingRemote(std::move(task.url), std::move(task.secret), task.requireTls, task.verifyTls);
-            }
+                PingRemote(task.url, task.secret, task.requireTls, task.verifyTls);
         }
         catch (std::exception const& e)
         {
@@ -1455,9 +1466,38 @@ void InstanceTracker::RunTaskWorker()
         }
 
         {
-            std::lock_guard<std::mutex> lock(_taskMutex);
+            std::unique_lock<std::mutex> lock(_taskMutex);
             if (_activeBackgroundTasks > 0)
                 --_activeBackgroundTasks;
+
+            if (task.type == BackgroundTaskType::Upload)
+            {
+                if (result == UploadResult::RetryLater)
+                {
+                    _uploadRetryDelay = _uploadRetryDelay.count() > 0
+                        ? std::min<std::chrono::seconds>(_uploadRetryDelay * 2, UploadRetryMaxDelay)
+                        : UploadRetryInitialDelay;
+
+                    if (!_shuttingDown)
+                    {
+                        // back to the front: all uploads hit the same endpoint,
+                        // so the whole queue waits and keeps its order
+                        _taskQueue.push_front(std::move(task));
+                        auto const waiting = std::count_if(_taskQueue.begin(), _taskQueue.end(),
+                            [](BackgroundTask const& queued) { return queued.type == BackgroundTaskType::Upload; });
+
+                        LOG_WARN("module", "Chronicle: upload endpoint unreachable, retrying in {}s "
+                                 "({} upload(s) waiting)", _uploadRetryDelay.count(), waiting);
+                        _taskCv.wait_for(lock, _uploadRetryDelay, [this]() { return _shuttingDown; });
+                        continue;
+                    }
+                }
+                else if (result == UploadResult::Uploaded && _uploadRetryDelay.count() > 0)
+                {
+                    LOG_INFO("module", "Chronicle: upload endpoint reachable again");
+                    _uploadRetryDelay = std::chrono::seconds(0);
+                }
+            }
         }
 
         _taskCv.notify_all();
@@ -1532,14 +1572,31 @@ void InstanceTracker::UploadOrphanedLogs()
             continue;
 
         std::string filePath = p.string();
-        LOG_INFO("module", "Chronicle: uploading orphaned log {}", filePath);
 
-        // We don't have the original instanceId/mapName/realmName/token, so these
-        // logs will not concatenate with any existing logs on the server.
-        // But it's better than losing them entirely.
-        QueueUploadTask(filePath,
-                        /*instanceId=*/0, /*mapName=*/std::string(""),
-                        /*realmName=*/std::string(""), /*instanceToken=*/std::string(""));
+        // Chronicle rejects an upload that is missing instance id, name or token
+        // (HTTP 400), so recover them from the "instance_<map>_<instance>_<epoch>"
+        // filename rather than sending blanks.
+        uint32 mapId = 0;
+        uint32 instanceId = 0;
+        if (!ParseLogFileName(p.filename().string(), mapId, instanceId))
+        {
+            LOG_WARN("module", "Chronicle: skipping unrecognised log file name {}", filePath);
+            continue;
+        }
+
+        std::string mapName = "Unknown Instance";
+        if (MapEntry const* mapEntry = sMapStore.LookupEntry(mapId))
+            mapName = mapEntry->name[sWorld->GetDefaultDbcLocale()];
+
+        // Derived from the file name so a sweep that fails and retries on the next
+        // startup appends to the same log group instead of forking a new one.
+        std::string instanceToken = OrphanInstanceToken(p.filename().string());
+
+        LOG_INFO("module", "Chronicle: uploading orphaned log {} (map {} \"{}\", instance {})",
+                 filePath, mapId, mapName, instanceId);
+
+        QueueUploadTask(filePath, instanceId, std::move(mapName),
+                        sWorld->GetRealmName(), std::move(instanceToken));
         ++count;
     }
 
@@ -1555,6 +1612,78 @@ std::string InstanceTracker::GenerateInstanceToken()
     std::array<uint8, 16> bytes{};
     for (auto& b : bytes)
         b = static_cast<uint8>(rand32() & 0xFF);
+    return Acore::Impl::ByteArrayToHexStr(bytes.data(), bytes.size());
+}
+
+// static
+bool InstanceTracker::ParseLogFileName(std::string const& fileName, uint32& mapId, uint32& instanceId)
+{
+    // "instance_<mapId>_<instanceId>_<epoch>.log", optionally with a ".<n>.snap"
+    // suffix from a snapshot upload. See CombatLogWriter::OpenNewFile.
+    constexpr char prefix[] = "instance_";
+    constexpr size_t prefixLen = sizeof(prefix) - 1;
+
+    if (fileName.compare(0, prefixLen, prefix) != 0)
+        return false;
+
+    size_t const mapStart = prefixLen;
+    size_t const mapEnd = fileName.find('_', mapStart);
+    if (mapEnd == std::string::npos)
+        return false;
+
+    size_t const instanceEnd = fileName.find('_', mapEnd + 1);
+    if (instanceEnd == std::string::npos)
+        return false;
+
+    try
+    {
+        size_t consumed = 0;
+        std::string const mapPart = fileName.substr(mapStart, mapEnd - mapStart);
+        unsigned long const parsedMap = std::stoul(mapPart, &consumed);
+        if (consumed != mapPart.size())
+            return false;
+
+        std::string const instancePart = fileName.substr(mapEnd + 1, instanceEnd - mapEnd - 1);
+        unsigned long const parsedInstance = std::stoul(instancePart, &consumed);
+        if (consumed != instancePart.size())
+            return false;
+
+        mapId = static_cast<uint32>(parsedMap);
+        instanceId = static_cast<uint32>(parsedInstance);
+    }
+    catch (std::exception const&)
+    {
+        return false;
+    }
+
+    return true;
+}
+
+// static
+std::string InstanceTracker::OrphanInstanceToken(std::string const& fileName)
+{
+    // FNV-1a over the file name, twice with different offset bases, to fill the
+    // same 32 hex characters a real instance token uses. Only needs to be stable
+    // and collision-free across the files in one log directory, not secret.
+    auto fnv1a = [&fileName](uint64 basis) -> uint64
+    {
+        uint64 hash = basis;
+        for (unsigned char c : fileName)
+        {
+            hash ^= static_cast<uint64>(c);
+            hash *= 1099511628211ULL;
+        }
+        return hash;
+    };
+
+    std::array<uint8, 16> bytes{};
+    uint64 const high = fnv1a(14695981039346656037ULL);
+    uint64 const low = fnv1a(1099511628211ULL);
+    for (size_t i = 0; i < 8; ++i)
+    {
+        bytes[i] = static_cast<uint8>((high >> (8 * (7 - i))) & 0xFF);
+        bytes[8 + i] = static_cast<uint8>((low >> (8 * (7 - i))) & 0xFF);
+    }
     return Acore::Impl::ByteArrayToHexStr(bytes.data(), bytes.size());
 }
 
@@ -1612,6 +1741,9 @@ CombatLogWriter* InstanceTracker::GetOrCreateWriter(Map* map)
         return nullptr;
 
     uint32 instanceId = map->GetInstanceId();
+    if (_unloadingInstances.count(instanceId))
+        return nullptr;
+
     auto it = _writers.find(instanceId);
     if (it != _writers.end())
     {
@@ -1692,6 +1824,22 @@ void InstanceTracker::OnInstanceIdRemoved(uint32 instanceId)
         return;
 
     RemoveInstance(instanceId);
+}
+
+void InstanceTracker::BeginInstanceUnload(uint32 instanceId)
+{
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _unloadingInstances.insert(instanceId);
+    }
+
+    RemoveInstance(instanceId);
+}
+
+void InstanceTracker::EndInstanceUnload(uint32 instanceId)
+{
+    std::lock_guard<std::mutex> lock(_mutex);
+    _unloadingInstances.erase(instanceId);
 }
 
 void InstanceTracker::RemoveInstance(uint32 instanceId)
@@ -1903,80 +2051,79 @@ static int DoSend(ParsedUrl const& parsed,
 } // anonymous namespace
 
 // static
-void InstanceTracker::UploadAndDelete(std::string path,
-                                       std::string url,
-                                       std::string secret,
-                                       uint32 instanceId,
-                                       std::string mapName,
-                                       std::string realmName,
-                                       std::string instanceToken,
-                                       bool requireTls,
-                                       bool verifyTls)
+InstanceTracker::UploadResult InstanceTracker::UploadAndDelete(BackgroundTask& task)
 {
     // 1. Gzip-compress the log file in memory (zlib, windowBits=31 → gzip format).
-    auto compressed = GzipFile(path);
-    if (compressed.empty())
+    if (task.compressed.empty())
     {
-        LOG_ERROR("module", "Chronicle: failed to gzip {}", path);
-        return;
+        task.compressed = GzipFile(task.path);
+        if (task.compressed.empty())
+        {
+            LOG_ERROR("module", "Chronicle: failed to gzip {}", task.path);
+            return UploadResult::Failed;
+        }
     }
 
     // 2. Parse the configured root URL and append the fixed upload path.
     //    Trailing slash on the configured value is handled: both
     //    "https://host" and "https://host/" resolve to /azerothcore/upload.
     ParsedUrl parsed;
-    if (!ParseUrl(url, "/api/v1/azerothcore/upload", parsed, requireTls))
+    if (!ParseUrl(task.url, "/api/v1/azerothcore/upload", parsed, task.requireTls))
     {
-        LOG_ERROR("module", "Chronicle: invalid upload URL or TLS policy mismatch: {}", url);
-        return;
+        LOG_ERROR("module", "Chronicle: invalid upload URL or TLS policy mismatch: {}", task.url);
+        return UploadResult::Failed;
     }
 
     // 3. Build multipart/form-data body.
     std::string contentType;
-    std::string body = BuildMultipart(compressed, contentType);
+    std::string body = BuildMultipart(task.compressed, contentType);
 
     // 4. Build the HTTP request.
     namespace http = boost::beast::http;
     http::request<http::string_body> req{http::verb::post, parsed.target, 11};
     req.set(http::field::host,          parsed.host);
     req.set(http::field::content_type,  contentType);
-    req.set(http::field::authorization, "Bearer " + secret);
-    req.set("X-Chronicle-Instance-Id",    std::to_string(instanceId));
-    req.set("X-Chronicle-Instance-Name", mapName);
-    req.set("X-Chronicle-Instance-Token", instanceToken);
-    req.set("X-Chronicle-Realm-Name",    realmName);
+    req.set(http::field::authorization, "Bearer " + task.secret);
+    req.set("X-Chronicle-Instance-Id",    std::to_string(task.instanceId));
+    req.set("X-Chronicle-Instance-Name", task.mapName);
+    req.set("X-Chronicle-Instance-Token", task.instanceToken);
+    req.set("X-Chronicle-Realm-Name",    task.realmName);
     req.body() = std::move(body);
     req.prepare_payload();
 
     // 5. Send and handle the response.
     try
     {
-        int status = DoSend(parsed, req, verifyTls);
+        int status = DoSend(parsed, req, task.verifyTls);
         if (status == 201)
         {
             std::error_code ec;
-            bool removed = std::filesystem::remove(path, ec);
+            bool removed = std::filesystem::remove(task.path, ec);
             if (ec)
             {
-                LOG_ERROR("module", "Chronicle: uploaded {} but failed to delete it: {}", path, ec.message());
+                LOG_ERROR("module", "Chronicle: uploaded {} but failed to delete it: {}", task.path, ec.message());
             }
             else if (!removed)
             {
-                LOG_WARN("module", "Chronicle: uploaded {} but it was already missing during delete", path);
+                LOG_WARN("module", "Chronicle: uploaded {} but it was already missing during delete", task.path);
             }
             else
             {
-                LOG_INFO("module", "Chronicle: uploaded and deleted {}", path);
+                LOG_INFO("module", "Chronicle: uploaded and deleted {}", task.path);
             }
+
+            return UploadResult::Uploaded;
         }
-        else
-        {
-            LOG_ERROR("module", "Chronicle: upload failed for {} (HTTP {}) url={}", path, status, url);
-        }
+
+        LOG_ERROR("module", "Chronicle: upload failed for {} (HTTP {}) url={}", task.path, status, task.url);
+
+        // any other 4xx is a bad key or request, resending won't fix it
+        return status == 429 || status >= 500 ? UploadResult::RetryLater : UploadResult::Failed;
     }
     catch (std::exception const& e)
     {
-        LOG_ERROR("module", "Chronicle: upload exception for {}: {}", path, e.what());
+        LOG_ERROR("module", "Chronicle: upload exception for {}: {}", task.path, e.what());
+        return UploadResult::RetryLater;
     }
 }
 

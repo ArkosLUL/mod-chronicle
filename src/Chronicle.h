@@ -230,6 +230,11 @@ public:
     void RemoveInstance(uint32 instanceId);
     void OnInstanceIdRemoved(uint32 instanceId);
 
+    // Wrap MapInstanced::DestroyInstance: its UnloadAll() strips every aura after the log is
+    // closed, and those writes must not open a new file that nothing would ever close.
+    void BeginInstanceUnload(uint32 instanceId);
+    void EndInstanceUnload(uint32 instanceId);
+
     // Called from UnitScript / GlobalScript / PlayerScript hooks — resolves unit→map→writer.
     void WriteForUnit(Unit* unit, std::string const& line);
     void WriteForMap(Map* map, std::string const& line);
@@ -260,6 +265,13 @@ private:
         Ping,
     };
 
+    enum class UploadResult
+    {
+        Uploaded,
+        RetryLater,
+        Failed,
+    };
+
     struct BackgroundTask
     {
         BackgroundTaskType type = BackgroundTaskType::Upload;
@@ -272,6 +284,8 @@ private:
         std::string instanceToken;
         bool requireTls = false;
         bool verifyTls = true;
+        // gzip output, kept so a retry doesn't recompress a log that can be hundreds of MB
+        std::vector<uint8> compressed;
     };
 
     InstanceTracker() = default;
@@ -297,6 +311,14 @@ private:
     // Uses AzerothCore's rand32() + ByteArrayToHexStr().
     static std::string GenerateInstanceToken();
 
+    // Recover map and instance ids from an "instance_<map>_<instance>_<epoch>.log"
+    // file name so orphaned logs can be uploaded with a real identity.
+    static bool ParseLogFileName(std::string const& fileName, uint32& mapId, uint32& instanceId);
+
+    // Token for an orphaned log, derived from its file name so retries append to
+    // the same log group rather than forking a new one.
+    static std::string OrphanInstanceToken(std::string const& fileName);
+
     std::mutex _mutex;
     std::unordered_map<uint32, std::unique_ptr<CombatLogWriter>> _writers;
     // Set of (instanceId, unitGuid) pairs to avoid duplicate UNIT_INFO
@@ -304,6 +326,7 @@ private:
     std::unordered_map<uint32, std::unordered_set<uint64>> _seenCombatants;
     // Per-instance random token, immune to AzerothCore instance-ID reuse.
     std::unordered_map<uint32, std::string> _instanceTokens;
+    std::unordered_set<uint32> _unloadingInstances;
 
     std::mutex _taskMutex;
     std::condition_variable _taskCv;
@@ -312,10 +335,10 @@ private:
     uint32 _activeBackgroundTasks = 0;
     bool _shuttingDown = false;
     uint64 _nextSnapshotId = 0;
+    // non-zero while the upload endpoint is unreachable, it's also the wait before the next retry
+    std::chrono::seconds _uploadRetryDelay{0};
 
-    static void UploadAndDelete(std::string path, std::string url, std::string secret,
-                                uint32 instanceId, std::string mapName, std::string realmName,
-                                std::string instanceToken, bool requireTls, bool verifyTls);
+    static UploadResult UploadAndDelete(BackgroundTask& task);
 
     bool        _enabled   = false;
     std::string _logDir    = "chronicle_logs";
