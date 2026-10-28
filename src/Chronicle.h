@@ -242,6 +242,10 @@ public:
     // Write directly to a known instance (used by hooks that provide Map* but no Unit*).
     void WriteForInstance(uint32 instanceId, std::string const& line);
 
+    // CHRONICLE_ENCOUNTER_START / _END. An END without a written START is dropped.
+    void WriteEncounterStart(Map* map, uint32 bossId);
+    void WriteEncounterEnd(Map* map, uint32 bossId, bool success);
+
     // Flush the log file for a given instance to disk (e.g. after boss kill).
     void FlushInstance(uint32 instanceId);
     void FlushMap(Map* map);
@@ -324,6 +328,9 @@ private:
     // Set of (instanceId, unitGuid) pairs to avoid duplicate UNIT_INFO
     std::unordered_map<uint32, std::unordered_set<uint64>> _seenUnits;
     std::unordered_map<uint32, std::unordered_set<uint64>> _seenCombatants;
+    // Bosses with a START and no END yet, by instance. Not cleared on idle rotation,
+    // a pull that spans one still needs its END in the next file.
+    std::unordered_map<uint32, std::unordered_set<uint32>> _openEncounters;
     // Per-instance random token, immune to AzerothCore instance-ID reuse.
     std::unordered_map<uint32, std::string> _instanceTokens;
     std::unordered_set<uint32> _unloadingInstances;

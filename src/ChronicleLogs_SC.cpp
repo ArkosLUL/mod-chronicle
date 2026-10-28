@@ -343,6 +343,24 @@ public:
     }
 };
 
+namespace
+{
+// SetBossState calls the hook first, then refuses DONE while a world boss minion is alive
+bool IsDoneRefused(Map* map, uint32 bossId)
+{
+    InstanceMap* instanceMap = map->ToInstanceMap();
+    InstanceScript const* script = instanceMap ? instanceMap->GetInstanceScript() : nullptr;
+    if (!script || bossId >= script->GetEncounterCount())
+        return false;
+
+    for (Creature* minion : script->GetBossInfo(bossId)->minion)
+        if (minion && minion->isWorldBoss() && minion->IsAlive())
+            return true;
+
+    return false;
+}
+}
+
 // ===========================================================================
 // GlobalScript — captures spell casts and aura application/removal.
 // ===========================================================================
@@ -369,7 +387,7 @@ public:
         if (!spell || !InstanceTracker::Instance().IsEnabled())
             return;
 
-        Unit* caster = spell->GetCaster();
+        Unit* caster = spell->GetCaster()->ToUnit();
         if (!caster)
             return;
 
@@ -416,10 +434,13 @@ public:
     // -----------------------------------------------------------------------
     void OnSpellExecuteLogSummonObject(Spell* spell, WorldObject* obj) override
     {
-        if (!spell || !spell->GetCaster() || !obj || !InstanceTracker::Instance().IsEnabled())
+        if (!spell || !obj || !InstanceTracker::Instance().IsEnabled())
             return;
 
-        Unit* caster = spell->GetCaster();
+        Unit* caster = spell->GetCaster()->ToUnit();
+        if (!caster)
+            return;
+
         SpellInfo const* spellInfo = spell->m_spellInfo;
         if (!spellInfo)
             return;
@@ -467,23 +488,19 @@ public:
         if (!instance || !InstanceTracker::Instance().IsEnabled())
             return;
 
-        if (newState == IN_PROGRESS && oldState != IN_PROGRESS)
+        if (newState == oldState)
+            return;
+
+        if (newState == IN_PROGRESS)
         {
-            InstanceTracker::Instance().WriteForMap(instance,
-                EventFormatter::EncounterStart(id, instance));
+            InstanceTracker::Instance().WriteEncounterStart(instance, id);
+            return;
         }
-        else if (oldState == IN_PROGRESS && newState == DONE)
-        {
-            InstanceTracker::Instance().WriteForMap(instance,
-                EventFormatter::EncounterEnd(id, instance, /*success=*/true));
-            InstanceTracker::Instance().FlushMap(instance);
-        }
-        else if (oldState == IN_PROGRESS && newState == FAIL)
-        {
-            InstanceTracker::Instance().WriteForMap(instance,
-                EventFormatter::EncounterEnd(id, instance, /*success=*/false));
-            InstanceTracker::Instance().FlushMap(instance);
-        }
+
+        if (oldState != IN_PROGRESS || (newState == DONE && IsDoneRefused(instance, id)))
+            return;
+
+        InstanceTracker::Instance().WriteEncounterEnd(instance, id, newState == DONE);
     }
 
     // -----------------------------------------------------------------------

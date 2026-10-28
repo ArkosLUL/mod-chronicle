@@ -61,9 +61,24 @@ the standard combat log.
 | `CHRONICLE_LOOT_ITEM` | Item looted, including loot source type, item entry, item name, and count |
 | `CHRONICLE_LOOT_MONEY` | Money looted, including loot source type and copper amount |
 | `CHRONICLE_SPELL_TARGET_RESULT` | Per-target hit/miss/reflect result captured from `Spell::m_UniqueTargetInfo` at `SPELL_GO` time |
-| `CHRONICLE_ENCOUNTER_START` | Boss encounter pulled (bossIndex, mapId, instanceId) |
-| `CHRONICLE_ENCOUNTER_END` | Boss encounter ended — kill or wipe (bossIndex, mapId, instanceId, success) |
+| `CHRONICLE_ENCOUNTER_START` | Boss state changed to `IN_PROGRESS` (bossIndex, mapId, instanceId) |
+| `CHRONICLE_ENCOUNTER_END` | Boss state left `IN_PROGRESS`; `success` is `1` for `DONE` (kill) and `0` for any other state (wipe or reset); written once per START (bossIndex, mapId, instanceId, success) |
 | `CHRONICLE_ENCOUNTER_CREDIT` | Boss kill credit with DBC encounter name, difficulty, completion bitmask |
+
+### Encounter Markers
+
+`CHRONICLE_ENCOUNTER_START` and `CHRONICLE_ENCOUNTER_END` follow
+`InstanceScript::SetBossState`. `bossIndex` is the instance script's boss id.
+
+- Every END has one earlier START. A START can stay open when the server
+  stops or the instance unloads in the middle of a pull.
+- END is written when the script resets the boss state, which can be later
+  than the wipe itself (Yogg-Saron: about 30 seconds).
+- After an idle log rotation the END can be in the next file.
+- Encounters whose script never uses `IN_PROGRESS` (Flame Leviathan in
+  Ulduar) and instances without the boss-state API get no markers. There a
+  consumer has to use the boss's own `CHRONICLE_UNIT_COMBAT`,
+  `CHRONICLE_UNIT_EVADE` and `UNIT_DIED` lines.
 
 ### Data Fidelity
 
@@ -174,7 +189,7 @@ have zero gameplay impact.
 | `OnSendAttackStateUpdate(CalcDamageInfo const*, int32)` | `Unit::SendAttackStateUpdate()` | Full melee hit/miss with all mitigation |
 | `OnSendSpellNonMeleeDamageLog(SpellNonMeleeDamage const*, int32)` | `Unit::SendSpellNonMeleeDamageLog()` | Full spell damage with all mitigation |
 | `OnSendHealSpellLog(HealInfo const&, bool)` | `Unit::SendHealSpellLog()` | Heal amount, overheal, absorb, crit |
-| `OnSendSpellMiss(Unit*, Unit*, uint32, SpellMissInfo)` | `Unit::SendSpellMiss()` | Spell miss with miss type |
+| `OnSendSpellMiss(Unit*, Unit*, uint32, SpellMissInfo)` | `WorldObject::SendSpellMiss()` | Spell miss with miss type |
 | `OnSendSpellDamageImmune(Unit*, Unit*, uint32)` | `Unit::SendSpellDamageImmune()` | Spell immunity |
 | `OnSendSpellDamageResist(Unit*, Unit*, uint32)` | `Unit::SendSpellDamageResist()` | Full spell resist |
 | `OnSendSpellNonMeleeReflectLog(SpellNonMeleeDamage*, Unit*)` | `Unit::SendSpellNonMeleeReflectLog()` | Spell reflect |

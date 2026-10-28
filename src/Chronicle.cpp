@@ -1349,6 +1349,7 @@ void InstanceTracker::Shutdown()
         _writers.clear();
         _seenUnits.clear();
         _seenCombatants.clear();
+        _openEncounters.clear();
         _instanceTokens.clear();
     }
 
@@ -1870,6 +1871,7 @@ void InstanceTracker::RemoveInstance(uint32 instanceId)
         }
         _seenUnits.erase(instanceId);
         _seenCombatants.erase(instanceId);
+        _openEncounters.erase(instanceId);
     }
 
     // Upload in background without blocking the game thread.
@@ -2227,6 +2229,40 @@ void InstanceTracker::WriteForInstance(uint32 instanceId, std::string const& lin
     auto it = _writers.find(instanceId);
     if (it != _writers.end())
         it->second->WriteLine(line);
+}
+
+void InstanceTracker::WriteEncounterStart(Map* map, uint32 bossId)
+{
+    if (!_enabled || !ShouldTrackMap(map))
+        return;
+
+    std::lock_guard<std::mutex> lock(_mutex);
+    CombatLogWriter* writer = GetOrCreateWriter(map);
+    if (!writer)
+        return;
+
+    _openEncounters[map->GetInstanceId()].insert(bossId);
+    writer->WriteLine(EventFormatter::EncounterStart(bossId, map));
+}
+
+void InstanceTracker::WriteEncounterEnd(Map* map, uint32 bossId, bool success)
+{
+    if (!_enabled || !ShouldTrackMap(map))
+        return;
+
+    std::lock_guard<std::mutex> lock(_mutex);
+
+    // checked before GetOrCreateWriter, an END without a START must not open a new file
+    auto openIt = _openEncounters.find(map->GetInstanceId());
+    if (openIt == _openEncounters.end() || !openIt->second.erase(bossId))
+        return;
+
+    CombatLogWriter* writer = GetOrCreateWriter(map);
+    if (!writer)
+        return;
+
+    writer->WriteLine(EventFormatter::EncounterEnd(bossId, map, success));
+    writer->Flush();
 }
 
 void InstanceTracker::FlushInstance(uint32 instanceId)
